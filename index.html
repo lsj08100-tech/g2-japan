@@ -86,7 +86,8 @@ const SDK=['https://cdn.jsdelivr.net/npm/@evenrealities/even_hub_sdk@0.0.16/dist
            'https://unpkg.com/@evenrealities/even_hub_sdk@0.0.16/dist/index.js'];
 const API='https://generativelanguage.googleapis.com/v1beta/models/';
 const TEXT_MODELS=['gemini-3.5-flash-lite','gemini-3.1-flash-lite'];
-const TTS_MODEL='gemini-3.8-flash-lite-tts';
+// 무료 한도가 모델마다 따로라서, 하나가 막히면 다음 것을 쓴다
+const TTS_MODELS=['gemini-3.8-flash-lite-tts','gemini-3.8-flash-tts','gemini-3.1-flash-tts-preview'];
 const $=id=>document.getElementById(id);
 const cfg={key:'',mic:'phone',voice:'Charon',sens:'2',ctx:'일본을 여행 중인 한국인. 식당, 숙소, 골프장, 가게에서 대화한다.'};
 
@@ -185,9 +186,20 @@ function log(who,ko,ja){
 
 /* ---------- Gemini ---------- */
 class ApiError extends Error{}
+const blocked=new Map(); // 모델 → 다시 써도 되는 시각
+const isDaily=b=>/PerDay|per day|daily/i.test(b);
+async function fail(r,model){
+  const body=await r.text();let msg=explain(r.status,body);
+  if(r.status===429){
+    const day=isDaily(body),sec=Math.ceil(+(/"retryDelay"\s*:\s*"([\d.]+)s/.exec(body)?.[1]||0))||60,what=model.includes('tts')?'음성':'통역';
+    blocked.set(model,Date.now()+(day?Math.max(sec,600):Math.min(sec,120))*1000);
+    msg=day?`오늘 쓸 수 있는 무료 ${what} 횟수를 다 썼습니다`:`무료 ${what} 한도입니다. ${Math.min(sec,120)}초 뒤 다시 해 주세요`;
+  }
+  const e=new ApiError(msg);e.code=r.status;return e;
+}
+const usable=list=>{const f=list.filter(m=>!(blocked.get(m)>Date.now()));return f.length?f:list.slice(0,1)};
 function explain(code,body){
   if(/API.?key|API_KEY|credential|ACCESS_TOKEN/i.test(body)||code===401||code===403)return 'Gemini 키가 맞지 않습니다. 설정을 확인하세요';
-  if(code===429)return '무료 사용 한도에 걸렸습니다. 잠시 후 다시 해 주세요';
   if(code>=500)return 'Gemini 서버가 바쁩니다. 다시 해 주세요';
   return `Gemini 오류 (${code})`;
 }
@@ -195,7 +207,7 @@ async function call(model,method,body,ms=20000){
   const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);
   try{
     const r=await fetch(API+model+method,{method:'POST',signal:ac.signal,headers:{'Content-Type':'application/json','x-goog-api-key':cfg.key},body:JSON.stringify(body)});
-    if(!r.ok){const e=new ApiError(explain(r.status,await r.text()));e.code=r.status;throw e}
+    if(!r.ok)throw await fail(r,model)
     return await r.json();
   }catch(e){
     if(e instanceof ApiError)throw e;
@@ -214,7 +226,7 @@ async function stream(model,body,onData,idle=15000){
   const ac=new AbortController();let t=setTimeout(()=>ac.abort(),idle);
   try{
     const r=await fetch(API+model+':streamGenerateContent?alt=sse',{method:'POST',signal:ac.signal,headers:{'Content-Type':'application/json','x-goog-api-key':cfg.key},body:JSON.stringify(body)});
-    if(!r.ok){const e=new ApiError(explain(r.status,await r.text()));e.code=r.status;throw e}
+    if(!r.ok)throw await fail(r,model)
     const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
     for(;;){
       const {done,value}=await rd.read();
@@ -243,7 +255,7 @@ async function askJson(prompt,pcm,onText){
   const body={contents:[{role:'user',parts:[{text:prompt},{inlineData:{mimeType:'audio/wav',data:b64(wav(pcm))}}]}],
     generationConfig:{responseMimeType:'application/json',maxOutputTokens:2048}};
   let last;
-  for(const m of TEXT_MODELS){
+  for(const m of usable(TEXT_MODELS)){
     let t='',stopped=false;
     try{
       await stream(m,body,parts=>{t+=parts.filter(p=>!p.thought).map(p=>p.text||'').join('');if(onText(t)===false){stopped=true;return false}});
@@ -386,6 +398,16 @@ function cancel(){hush();back()}
 
 /* ---------- 일본어 음성 ---------- */
 const cache=new Map();
+// 한 번 만든 음성은 휴대폰에 저장해 두고 다시 쓴다
+const db=new Promise(f=>{try{const q=indexedDB.open('g2jp',1);q.onupgradeneeded=()=>q.result.createObjectStore('v');q.onsuccess=()=>f(q.result);q.onerror=q.onblocked=()=>f(null)}catch{f(null)}});
+async function keep(key,val){const d=await db;try{d?.transaction('v','readwrite').objectStore('v').put(val,key)}catch{}}
+async function recall(key){
+  if(cache.has(key))return cache.get(key);
+  const d=await db;if(!d)return null;
+  const v=await new Promise(f=>{try{const q=d.transaction('v').objectStore('v').get(key);q.onsuccess=()=>f(q.result);q.onerror=()=>f(null)}catch{f(null)}});
+  if(!v)return null;
+  const b=toBuffer(v.u,v.rate);cache.set(key,b);return b;
+}
 const ttsBody=(ja,vc)=>({contents:[{role:'user',parts:[{text:ja}]}],generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:vc}}});
 const bytesOf=d=>Uint8Array.from(atob(d),c=>c.charCodeAt(0));
 const rateOf=m=>+(/rate=(\d+)/.exec(m||'')?.[1]||24000);
@@ -396,14 +418,14 @@ function toBuffer(u,rate){
 }
 function concat(list){const o=new Uint8Array(list.reduce((n,x)=>n+x.length,0));let p=0;for(const x of list){o.set(x,p);p+=x.length}return o}
 // 한 번에 받는 예비 방식
-async function ttsWhole(ja){
+async function ttsWhole(model,ja){
   let j;
-  try{j=await call(TTS_MODEL,':generateContent',ttsBody(ja,{voice:cfg.voice}))}
-  catch(e){if(e.code!==400)throw e;j=await call(TTS_MODEL,':generateContent',ttsBody(ja,{prebuiltVoiceConfig:{voiceName:cfg.voice}}))}
+  try{j=await call(model,':generateContent',ttsBody(ja,{voice:cfg.voice}))}
+  catch(e){if(e.code!==400)throw e;j=await call(model,':generateContent',ttsBody(ja,{prebuiltVoiceConfig:{voiceName:cfg.voice}}))}
   const d=j.candidates?.[0]?.content?.parts?.find(p=>p.inlineData)?.inlineData;
   if(!d)throw new ApiError('음성을 만들지 못했습니다');
   const u=bytesOf(d.data);
-  return String.fromCharCode(...u.subarray(0,4))==='RIFF'?await actx.decodeAudioData(u.buffer):toBuffer(u,rateOf(d.mimeType));
+  return String.fromCharCode(...u.subarray(0,4))==='RIFF'?{u:u.slice(44),rate:24000}:{u,rate:rateOf(d.mimeType)};
 }
 // 음성 조각을 이어서 재생한다. 끝까지 재생되면 끝난다
 async function play(ja,my,onStart){
@@ -413,31 +435,38 @@ async function play(ja,my,onStart){
     if(!next)onStart();
     next=Math.max(next,actx.currentTime+.04);n.start(next);next+=b.duration;
   };
-  const key=cfg.voice+ja;
-  if(cache.has(key))put(cache.get(key));
+  const key=cfg.voice+ja,saved=await recall(key);
+  if(my!==job)return;
+  if(saved)put(saved);
   else{
-    const all=[];let hold=[],held=0,rate=24000,odd=new Uint8Array(0),first=true;
-    const flush=()=>{if(!held)return;const u=concat(hold);hold=[];held=0;put(toBuffer(u,rate))};
-    let failed=null;
-    try{
-      await stream(TTS_MODEL,ttsBody(ja,{voice:cfg.voice}),parts=>{
-        if(my!==job)return false;
-        for(const p of parts){
-          if(!p.inlineData)continue;
-          let u=bytesOf(p.inlineData.data);
-          if(first){first=false;rate=rateOf(p.inlineData.mimeType);if(String.fromCharCode(...u.subarray(0,4))==='RIFF')u=u.slice(44)}
-          u=concat([odd,u]);odd=u.slice(u.length&~1);u=u.slice(0,u.length&~1);
-          all.push(u);hold.push(u);held+=u.length;
-          if(held>=rate*2*(next?.1:.25))flush(); // 끊기지 않게 처음에만 0.25초를 모은다
-        }
-      });
-    }catch(e){failed=e}
-    if(my!==job)return;
-    if(!all.length){
-      if(failed&&failed.code!==400&&failed.code!==404)throw failed;
-      const b=await ttsWhole(ja);if(my!==job)return;cache.set(key,b);put(b);
-    }else{flush();if(!failed)cache.set(key,toBuffer(concat(all),rate))}
-    if(cache.size>40)cache.delete(cache.keys().next().value);
+    let done=null,last=null;
+    for(const model of usable(TTS_MODELS)){
+      const all=[];let hold=[],held=0,rate=24000,odd=new Uint8Array(0),first=true,failed=null;
+      const flush=()=>{if(!held)return;const u=concat(hold);hold=[];held=0;put(toBuffer(u,rate))};
+      try{
+        await stream(model,ttsBody(ja,{voice:cfg.voice}),parts=>{
+          if(my!==job)return false;
+          for(const p of parts){
+            if(!p.inlineData)continue;
+            let u=bytesOf(p.inlineData.data);
+            if(first){first=false;rate=rateOf(p.inlineData.mimeType);if(String.fromCharCode(...u.subarray(0,4))==='RIFF')u=u.slice(44)}
+            u=concat([odd,u]);odd=u.slice(u.length&~1);u=u.slice(0,u.length&~1);
+            all.push(u);hold.push(u);held+=u.length;
+            if(held>=rate*2*(next?.1:.25))flush(); // 끊기지 않게 처음에만 0.25초를 모은다
+          }
+        });
+      }catch(e){failed=e}
+      if(my!==job)return;
+      if(all.length){flush();done={u:concat(all),rate,part:!!failed};break}
+      last=failed;
+      if(!failed||failed.code===400||failed.code===404){
+        try{done=await ttsWhole(model,ja);if(my!==job)return;put(toBuffer(done.u,done.rate));break}catch(e){last=e;if(my!==job)return}
+      }
+      if(!last?.code||last.code===401||last.code===403)break;
+    }
+    if(!done)throw last||new ApiError('음성을 만들지 못했습니다');
+    if(!done.part){cache.set(key,toBuffer(done.u,done.rate));keep(key,{u:done.u,rate:done.rate})}
+    if(cache.size>60)cache.delete(cache.keys().next().value);
   }
   while(my===job&&actx.currentTime<next)await new Promise(f=>setTimeout(f,60));
 }
