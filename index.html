@@ -52,6 +52,8 @@ header{display:flex;justify-content:space-between;align-items:center;gap:10px}
   <label>Gemini API 키<input id="key" type="password" autocomplete="off" placeholder="여기에 붙여 넣기"></label>
   <label>상대 말을 듣는 마이크
     <select id="mic"><option value="phone">휴대폰 마이크 (추천)</option><option value="glasses">안경 마이크</option></select></label>
+  <label>일본어 목소리
+    <select id="voice"><option value="Charon">남자 · 차분한 목소리</option><option value="Orus">남자 · 단단한 목소리</option><option value="Puck">남자 · 밝은 목소리</option><option value="Kore">여자</option></select></label>
   <label>주변 소음
     <select id="sens"><option value="1">조용한 곳</option><option value="2">보통</option><option value="3">시끄러운 곳</option></select></label>
   <label>지금 상황 (예상 답변에 반영됩니다)<textarea id="ctx" rows="2"></textarea></label>
@@ -66,7 +68,7 @@ header{display:flex;justify-content:space-between;align-items:center;gap:10px}
 
 <section id="showBox" hidden>
   <h2>상대에게 보여줄 일본어</h2>
-  <div id="showJa" lang="ja"></div><div id="showPron" class="pron" style="font-size:20px"></div><div id="showKo" style="color:var(--sub)"></div>
+  <div id="showJa" lang="ja"></div><div id="showPron" class="pron" style="font-size:20px"></div><div id="showKo" style="color:var(--sub)"></div><div id="perf" style="color:var(--sub);font-size:14px"></div>
   <button id="again" style="margin-top:10px">다시 말하기</button>
 </section>
 
@@ -86,12 +88,13 @@ const API='https://generativelanguage.googleapis.com/v1beta/models/';
 const TEXT_MODELS=['gemini-3.5-flash-lite','gemini-3.1-flash-lite'];
 const TTS_MODEL='gemini-3.8-flash-lite-tts';
 const $=id=>document.getElementById(id);
-const cfg={key:'',mic:'phone',sens:'2',ctx:'일본을 여행 중인 한국인. 식당, 숙소, 골프장, 가게에서 대화한다.'};
+const cfg={key:'',mic:'phone',voice:'Charon',sens:'2',ctx:'일본을 여행 중인 한국인. 식당, 숙소, 골프장, 가게에서 대화한다.'};
 
 /* ---------- 상태 ---------- */
 // mode: off | listen | record | think | speak
-const S={mode:'off',ko:'',ja:'',replies:[],sel:0,pending:null,lastScroll:0,repliesAt:0,note:'',spoken:null,history:[]};
-let bridge=null,sdk=null,pageReady=false,actx=null,source=null,job=0,recTimer=0,lock=null,webMic=null;
+const S={mode:'off',ko:'',ja:'',replies:[],sel:0,pending:null,lastScroll:0,repliesAt:0,note:'',prep:false,perf:'',spoken:null,history:[]};
+const nodes=new Set();
+let bridge=null,sdk=null,pageReady=false,actx=null,job=0,recTimer=0,lock=null,webMic=null;
 
 /* ---------- 저장 ---------- */
 async function load(){
@@ -123,10 +126,10 @@ function lensText(){
   if(S.mode==='record')return '● 한국어로 말씀하세요\n\n탭: 말 끝내기\n두 번 탭: 취소';
   if(S.mode==='think')return '일본어로 바꾸는 중…\n\n두 번 탭: 취소';
   if(S.mode==='speak'&&S.spoken)
-    return clip(`휴대폰이 말하는 중\n${S.spoken.ko}\n\n[${S.spoken.pron}]`,8)+'\n\n두 번 탭: 멈춤';
+    return clip(`휴대폰이 말하는 중\n${S.spoken.ko}\n\n${S.spoken.pron?`[${S.spoken.pron}]`:''}`,8)+'\n\n두 번 탭: 멈춤';
   const foot=S.note?`\n${clip(S.note,2)}`:'';
   const items=[...S.replies.map(r=>r.ko),'직접 말하기'];
-  const full=items.map((t,i)=>{
+  const full=(S.prep?'   답변 준비 중…\n':'')+items.map((t,i)=>{
     const on=i===S.sel,p=on&&S.replies[i]?.pron;
     return `${on?'▶':'  '} ${t}${p?`\n     [${p}]`:''}`}).join('\n');
   const cur=`▶ ${items[S.sel]} (${S.sel+1}/${items.length})`+(S.replies[S.sel]?.pron?`\n     [${S.replies[S.sel].pron}]`:'');
@@ -168,7 +171,7 @@ function render(){
   $('talk').textContent=S.mode==='record'?'말 끝내기':S.mode==='speak'?'말하기 멈춤':'직접 말하기';
   $('talk').className=S.mode==='record'?'rec':'';
   $('showBox').hidden=!S.spoken;
-  if(S.spoken){$('showJa').textContent=S.spoken.ja;$('showPron').textContent=S.spoken.pron;$('showKo').textContent=S.spoken.ko}
+  if(S.spoken){$('showJa').textContent=S.spoken.ja;$('showPron').textContent=S.spoken.pron;$('perf').textContent=S.perf;$('showKo').textContent=S.spoken.ko}
   pushLens();
 }
 let noteTimer=0;
@@ -206,17 +209,47 @@ function wav(pcm){
   h.setUint32(24,16000,true);h.setUint32(28,32000,true);h.setUint16(32,2,true);h.setUint16(34,16,true);s(36,'data');h.setUint32(40,pcm.byteLength,true);
   const o=new Uint8Array(44+pcm.byteLength);o.set(new Uint8Array(h.buffer));o.set(new Uint8Array(pcm.buffer,pcm.byteOffset,pcm.byteLength),44);return o;
 }
-async function askJson(prompt,pcm){
+// 결과를 조각조각 받는다. onData가 false를 돌려주면 중단한다. idle: 이 시간 동안 아무것도 안 오면 포기
+async function stream(model,body,onData,idle=15000){
+  const ac=new AbortController();let t=setTimeout(()=>ac.abort(),idle);
+  try{
+    const r=await fetch(API+model+':streamGenerateContent?alt=sse',{method:'POST',signal:ac.signal,headers:{'Content-Type':'application/json','x-goog-api-key':cfg.key},body:JSON.stringify(body)});
+    if(!r.ok){const e=new ApiError(explain(r.status,await r.text()));e.code=r.status;throw e}
+    const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
+    for(;;){
+      const {done,value}=await rd.read();
+      clearTimeout(t);t=setTimeout(()=>ac.abort(),idle);
+      buf+=done?dec.decode()+'\n':dec.decode(value,{stream:true});
+      const lines=buf.split(/\r?\n/);buf=lines.pop();
+      for(const l of lines){
+        if(!l.startsWith('data:'))continue;
+        let j;try{j=JSON.parse(l.slice(5))}catch{continue}
+        if(onData(j.candidates?.[0]?.content?.parts||[])===false){ac.abort();return}
+      }
+      if(done)return;
+    }
+  }catch(e){
+    if(e instanceof ApiError)throw e;
+    throw new ApiError(e.name==='AbortError'?'응답이 너무 늦습니다. 다시 해 주세요':'인터넷 연결을 확인하세요');
+  }finally{clearTimeout(t)}
+}
+// 아직 다 오지 않은 JSON에서 이미 끝난 값만 꺼낸다
+function field(t,name){
+  const m=new RegExp(`"${name}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(t);
+  if(!m)return null;
+  try{return JSON.parse(`"${m[1]}"`).trim()}catch{return null}
+}
+async function askJson(prompt,pcm,onText){
   const body={contents:[{role:'user',parts:[{text:prompt},{inlineData:{mimeType:'audio/wav',data:b64(wav(pcm))}}]}],
     generationConfig:{responseMimeType:'application/json',maxOutputTokens:2048}};
   let last;
   for(const m of TEXT_MODELS){
+    let t='',stopped=false;
     try{
-      const j=await call(m,':generateContent',body);
-      const t=(j.candidates?.[0]?.content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||'').join('');
-      const a=t.indexOf('{'),z=t.lastIndexOf('}');
-      try{return JSON.parse(t.slice(a,z+1))}catch{throw new ApiError('통역 결과를 읽지 못했습니다. 다시 해 주세요')}
-    }catch(e){last=e;if(e.code!==404&&e.code!==429&&!(e.code>=500))throw e}
+      await stream(m,body,parts=>{t+=parts.filter(p=>!p.thought).map(p=>p.text||'').join('');if(onText(t)===false){stopped=true;return false}});
+      if(stopped)return null;
+      try{return JSON.parse(t.slice(t.indexOf('{'),t.lastIndexOf('}')+1))}catch{throw new ApiError('통역 결과를 읽지 못했습니다. 다시 해 주세요')}
+    }catch(e){last=e;if(t||(e.code!==404&&e.code!==429&&!(e.code>=500)))throw e}
   }
   throw last;
 }
@@ -251,13 +284,20 @@ function onHeard(pcm){
   waiting++;const my=session;
   queue=queue.then(async()=>{
     if(my!==session)return;
+    let shown=false;
     try{
-      const r=await askJson(listenPrompt(),pcm);
-      if(my!==session||!str(r.ko)||r.lang==='ko'||r.lang==='none')return;
-      S.ko=str(r.ko);S.ja=str(r.ja);S.note='';
+      const r=await askJson(listenPrompt(),pcm,t=>{
+        if(my!==session)return false;
+        const lang=field(t,'lang'),ko=field(t,'ko');
+        if(shown||!ko||!lang||lang==='ko'||lang==='none')return;
+        shown=true;S.ko=ko;S.ja=field(t,'ja')||'';S.note='';
+        if(S.mode==='listen'&&Date.now()-S.lastScroll>5000){S.replies=[];S.sel=0;S.prep=true;S.repliesAt=Date.now()}
+        render();
+      });
+      if(!r||!shown)return;
       const reps=(Array.isArray(r.replies)?r.replies:[]).map(x=>({ko:str(x?.ko),ja:str(x?.ja),pron:str(x?.pron)})).filter(x=>x.ko&&x.ja).slice(0,3);
-      log('상대',S.ko,S.ja);offer(reps);
-    }catch(e){if(my===session)note(e.message)}
+      S.prep=false;log('상대',S.ko,S.ja);offer(reps);
+    }catch(e){S.prep=false;if(my===session)note(e.message)}
   }).finally(()=>waiting--);
 }
 // 고르는 도중에 답변 목록이 바뀌면 엉뚱한 말이 나가므로 5초 동안 미룬다
@@ -297,7 +337,7 @@ function chunk(c){
   if(!loud)floor=floor*.95+rms*.05;
   if(S.mode==='record'){
     chunks.push(c);if(loud){voiced++;quiet=0}else quiet++;
-    if((voiced>=3&&quiet>=18)||chunks.length>=250)finishRecord();
+    if((voiced>=3&&quiet>=12)||chunks.length>=250)finishRecord();
     else if(!voiced&&chunks.length>=80){setMode('listen');note('말소리가 들리지 않았습니다')}
     return;
   }
@@ -308,7 +348,7 @@ function chunk(c){
     return;
   }
   chunks.push(c);if(loud){voiced++;quiet=0}else quiet++;
-  if(quiet>=8||chunks.length>=150){
+  if(quiet>=7||chunks.length>=150){
     const cut=chunks.length>=150,out=chunks,n=voiced;
     if(cut){ // 소음이 계속되는 곳이면 기준을 올린다
       const r=out.map(x=>{let s=0;for(const y of x)s+=y*y;return Math.sqrt(s/CH)}).sort((a,b)=>a-b);
@@ -326,50 +366,92 @@ function startRecord(){if(S.mode!=='listen')return;clearTimeout(recTimer);S.note
 async function finishRecord(){
   if(S.mode!=='record')return;
   if(chunks.length<5){setMode('listen');note('말소리가 들리지 않았습니다');return}
-  const pcm=join(chunks),my=++job;setMode('think');
+  const tail=Math.max(0,quiet-3),pcm=join(tail&&voiced?chunks.slice(0,-tail):chunks),my=++job,t0=performance.now();
+  setMode('think');
+  let said=null,talking=null;
   try{
-    const r=await askJson(talkPrompt(),pcm);
-    if(my!==job)return;
-    if(!str(r.ja)){back();note('알아듣지 못했습니다. 다시 말씀해 주세요');return}
-    await speak({ko:str(r.ko),ja:str(r.ja),pron:str(r.pron)},true);
-  }catch(e){if(my===job){back();note(e.message)}}
+    const r=await askJson(talkPrompt(),pcm,t=>{
+      if(my!==job)return false;
+      const ja=!said&&field(t,'ja');
+      if(ja){said={ko:field(t,'ko')||'',ja,pron:''};talking=speak(said,my,t0)}
+    });
+    if(said&&r){said.pron=str(r.pron);if(S.spoken===said)render()}
+    if(!said&&my===job){back();note('알아듣지 못했습니다. 다시 말씀해 주세요')}
+  }catch(e){if(!said&&my===job){back();note(e.message)}}
+  await talking;
 }
 function back(){if(S.mode==='off')return;S.lastScroll=0;S.mode='listen';resetVad();if(S.pending)applyPending();render()}
-function cancel(){job++;try{source?.stop()}catch{}source=null;back()}
+function hush(){job++;for(const n of nodes)try{n.stop()}catch{}nodes.clear()}
+function cancel(){hush();back()}
 
 /* ---------- 일본어 음성 ---------- */
 const cache=new Map();
-async function tts(ja){
-  if(cache.has(ja))return cache.get(ja);
-  const body=vc=>({contents:[{role:'user',parts:[{text:ja}]}],generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:vc}}});
+const ttsBody=(ja,vc)=>({contents:[{role:'user',parts:[{text:ja}]}],generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:vc}}});
+const bytesOf=d=>Uint8Array.from(atob(d),c=>c.charCodeAt(0));
+const rateOf=m=>+(/rate=(\d+)/.exec(m||'')?.[1]||24000);
+function toBuffer(u,rate){
+  const n=u.length>>1,v=new DataView(u.buffer,u.byteOffset,n*2),b=actx.createBuffer(1,Math.max(1,n),rate),f=b.getChannelData(0);
+  for(let i=0;i<n;i++)f[i]=v.getInt16(i*2,true)/32768;
+  return b;
+}
+function concat(list){const o=new Uint8Array(list.reduce((n,x)=>n+x.length,0));let p=0;for(const x of list){o.set(x,p);p+=x.length}return o}
+// 한 번에 받는 예비 방식
+async function ttsWhole(ja){
   let j;
-  try{j=await call(TTS_MODEL,':generateContent',body({voice:'Kore'}))}
-  catch(e){if(e.code!==400)throw e;j=await call(TTS_MODEL,':generateContent',body({prebuiltVoiceConfig:{voiceName:'Kore'}}))}
+  try{j=await call(TTS_MODEL,':generateContent',ttsBody(ja,{voice:cfg.voice}))}
+  catch(e){if(e.code!==400)throw e;j=await call(TTS_MODEL,':generateContent',ttsBody(ja,{prebuiltVoiceConfig:{voiceName:cfg.voice}}))}
   const d=j.candidates?.[0]?.content?.parts?.find(p=>p.inlineData)?.inlineData;
   if(!d)throw new ApiError('음성을 만들지 못했습니다');
-  const u=Uint8Array.from(atob(d.data),c=>c.charCodeAt(0));
-  let buf;
-  if(String.fromCharCode(...u.subarray(0,4))==='RIFF')buf=await actx.decodeAudioData(u.buffer);
-  else{
-    const rate=+(/rate=(\d+)/.exec(d.mimeType||'')?.[1]||24000),n=u.length>>1,v=new DataView(u.buffer);
-    buf=actx.createBuffer(1,n,rate);const f=buf.getChannelData(0);for(let i=0;i<n;i++)f[i]=v.getInt16(i*2,true)/32768;
-  }
-  cache.set(ja,buf);if(cache.size>40)cache.delete(cache.keys().next().value);
-  return buf;
+  const u=bytesOf(d.data);
+  return String.fromCharCode(...u.subarray(0,4))==='RIFF'?await actx.decodeAudioData(u.buffer):toBuffer(u,rateOf(d.mimeType));
 }
-async function speak(r,own){
-  if(!own&&S.mode!=='listen')return;
-  const my=++job;S.note='';S.spoken=r;setMode('speak');
-  try{
-    const buf=await tts(r.ja);
+// 음성 조각을 이어서 재생한다. 끝까지 재생되면 끝난다
+async function play(ja,my,onStart){
+  let next=0;
+  const put=b=>{
+    const n=actx.createBufferSource();n.buffer=b;n.connect(actx.destination);nodes.add(n);n.onended=()=>nodes.delete(n);
+    if(!next)onStart();
+    next=Math.max(next,actx.currentTime+.04);n.start(next);next+=b.duration;
+  };
+  const key=cfg.voice+ja;
+  if(cache.has(key))put(cache.get(key));
+  else{
+    const all=[];let hold=[],held=0,rate=24000,odd=new Uint8Array(0),first=true;
+    const flush=()=>{if(!held)return;const u=concat(hold);hold=[];held=0;put(toBuffer(u,rate))};
+    let failed=null;
+    try{
+      await stream(TTS_MODEL,ttsBody(ja,{voice:cfg.voice}),parts=>{
+        if(my!==job)return false;
+        for(const p of parts){
+          if(!p.inlineData)continue;
+          let u=bytesOf(p.inlineData.data);
+          if(first){first=false;rate=rateOf(p.inlineData.mimeType);if(String.fromCharCode(...u.subarray(0,4))==='RIFF')u=u.slice(44)}
+          u=concat([odd,u]);odd=u.slice(u.length&~1);u=u.slice(0,u.length&~1);
+          all.push(u);hold.push(u);held+=u.length;
+          if(held>=rate*2*(next?.1:.25))flush(); // 끊기지 않게 처음에만 0.25초를 모은다
+        }
+      });
+    }catch(e){failed=e}
     if(my!==job)return;
+    if(!all.length){
+      if(failed&&failed.code!==400&&failed.code!==404)throw failed;
+      const b=await ttsWhole(ja);if(my!==job)return;cache.set(key,b);put(b);
+    }else{flush();if(!failed)cache.set(key,toBuffer(concat(all),rate))}
+    if(cache.size>40)cache.delete(cache.keys().next().value);
+  }
+  while(my===job&&actx.currentTime<next)await new Promise(f=>setTimeout(f,60));
+}
+async function speak(r,own,t0=performance.now()){
+  if(!own&&S.mode!=='listen')return;
+  const my=own||++job,t1=performance.now();S.note='';S.perf='';S.spoken=r;setMode('speak');
+  try{
     if(actx.state!=='running')await Promise.race([actx.resume(),new Promise(f=>setTimeout(f,800))]);
     if(actx.state!=='running')throw new ApiError('휴대폰 화면을 한 번 누른 뒤 다시 해 주세요');
+    await play(r.ja,my,()=>{
+      const s=x=>(x/1000).toFixed(1),now=performance.now();
+      S.perf=own?`소리까지 ${s(now-t0)}초 (번역 ${s(t1-t0)} + 음성 ${s(now-t1)})`:`소리까지 ${s(now-t1)}초`;render()});
     if(my!==job)return;
-    await new Promise(done=>{source=actx.createBufferSource();source.buffer=buf;source.connect(actx.destination);source.onended=done;source.start();
-      setTimeout(done,buf.duration*1000+1500)});
-    if(my!==job)return;
-    source=null;log('나',r.ko,r.ja);
+    log('나',r.ko,r.ja);
     if(!S.pending){S.replies=[];S.sel=0}
     await new Promise(f=>setTimeout(f,250)); // 스피커 잔향이 마이크로 들어가지 않게
     if(my===job)back();
@@ -433,13 +515,14 @@ async function start(){
   catch{note('마이크를 켜지 못했습니다. 마이크 권한을 허용해 주세요',9000)}
   $('start').disabled=false;
 }
-function stop(){if(S.mode==='off')return;session++;job++;try{source?.stop()}catch{}source=null;S.pending=null;setMode('off');micOff();lock?.release?.().catch(()=>{})}
+function stop(){if(S.mode==='off')return;session++;hush();S.pending=null;S.prep=false;setMode('off');micOff();lock?.release?.().catch(()=>{})}
 
 $('start').onclick=()=>S.mode==='off'?start():stop();
 $('talk').onclick=()=>{unlockAudio();S.mode==='record'?finishRecord():S.mode==='speak'?cancel():startRecord()};
 $('again').onclick=()=>{if(S.mode!=='listen')return note('먼저 [시작]을 눌러 주세요');speak(S.spoken)};
 $('mic').onchange=async()=>{readCfg();store();if(S.mode!=='off'){stop();await start()}};
 $('sens').onchange=()=>{readCfg();store()};
+$('voice').onchange=()=>{readCfg();store()};
 $('ctx').onchange=()=>{readCfg();store()};
 $('save').onclick=async()=>{
   readCfg();if(!cfg.key)return note('Gemini 키를 넣어 주세요');
