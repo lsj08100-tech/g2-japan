@@ -30,6 +30,7 @@ header{display:flex;justify-content:space-between;align-items:center;gap:10px}
 .reply b,.phrase b{display:block}
 .reply small,.phrase small{color:var(--sub);display:block}
 #showJa{font-size:32px;line-height:1.45;font-weight:700;overflow-wrap:anywhere}
+.pron{display:block;color:var(--main);font-weight:600;font-size:16px;overflow-wrap:anywhere}
 .phrases{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .phrase{text-align:left}
 .bar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:10px 14px calc(10px + env(safe-area-inset-bottom))}
@@ -65,7 +66,7 @@ header{display:flex;justify-content:space-between;align-items:center;gap:10px}
 
 <section id="showBox" hidden>
   <h2>상대에게 보여줄 일본어</h2>
-  <div id="showJa" lang="ja"></div><div id="showKo" style="color:var(--sub)"></div>
+  <div id="showJa" lang="ja"></div><div id="showPron" class="pron" style="font-size:20px"></div><div id="showKo" style="color:var(--sub)"></div>
   <button id="again" style="margin-top:10px">다시 말하기</button>
 </section>
 
@@ -160,14 +161,14 @@ function render(){
   const box=$('replies');box.textContent='';
   S.replies.forEach((r,i)=>{
     const b=el('button',null,'reply'+(i===S.sel?' on':''));
-    b.append(el('b',r.ko),el('small',`${r.ja}  [${r.pron}]`));
+    b.append(el('b',r.ko),el('small',r.ja),el('span',r.pron,'pron'));
     b.disabled=S.mode!=='listen';b.onclick=()=>speak(r);box.append(b)});
   $('start').textContent=S.mode==='off'?'시작':'멈춤';
   $('talk').disabled=S.mode==='off'||S.mode==='think';
   $('talk').textContent=S.mode==='record'?'말 끝내기':S.mode==='speak'?'말하기 멈춤':'직접 말하기';
   $('talk').className=S.mode==='record'?'rec':'';
   $('showBox').hidden=!S.spoken;
-  if(S.spoken){$('showJa').textContent=S.spoken.ja;$('showKo').textContent=S.spoken.ko}
+  if(S.spoken){$('showJa').textContent=S.spoken.ja;$('showPron').textContent=S.spoken.pron;$('showKo').textContent=S.spoken.ko}
   pushLens();
 }
 let noteTimer=0;
@@ -459,7 +460,7 @@ document.addEventListener('visibilitychange',async()=>{
  ['통역 앱을 쓰겠습니다','日本語が話せないので、音声を聞き取る通訳アプリを使ってもよろしいですか。','니혼고가 하나세나이노데, 온세에오 키키토루 츠우야쿠 아푸리오 츠캇테모 요로시이데스카'],
  ['이것으로 부탁합니다','これをお願いします。','코레오 오네가이시마스'],['계산 부탁합니다','お会計をお願いします。','오카이케에오 오네가이시마스'],
  ['화장실이 어디예요?','お手洗いはどこですか。','오테아라이와 도코데스카']].forEach(([ko,ja,pron])=>{
-  const b=el('button',null,'phrase');b.append(el('b',ko),el('small',ja));
+  const b=el('button',null,'phrase');b.append(el('b',ko),el('small',ja),el('span',pron,'pron'));
   b.onclick=()=>S.mode==='off'?note('먼저 [시작]을 눌러 주세요'):speak({ko,ja,pron});$('phrases').append(b)});
 
 /* ---------- 안경 연결 ---------- */
